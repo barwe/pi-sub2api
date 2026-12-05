@@ -108,7 +108,31 @@ function resolveValue(raw: string | undefined, scopedEnv?: Record<string, string
   return raw;
 }
 
-function readSub2apiCredential(): { key: string; base: string; protocol: ProtocolMode } {
+/**
+ * Optional fallback context window for model ids that match no explicit rule.
+ * Kept out of the code so a gateway fronting mostly 1M models does not need a
+ * patch; per-model exceptions stay in pi's models.json modelOverrides, which
+ * pi applies after the extension registers its models.
+ */
+function readDefaultContextWindow(lookup: (name: string) => string | undefined): number | undefined {
+  const raw = lookup("SUB2API_DEFAULT_CONTEXT_WINDOW");
+  if (!raw) return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    console.warn(
+      `[sub2api] ignoring invalid SUB2API_DEFAULT_CONTEXT_WINDOW "${raw}" (expected a positive integer).`,
+    );
+    return undefined;
+  }
+  return value;
+}
+
+function readSub2apiCredential(): {
+  key: string;
+  base: string;
+  protocol: ProtocolMode;
+  defaultContextWindow?: number;
+} {
   try {
     const authPath = join(agentDir(), "auth.json");
     const data = JSON.parse(readFileSync(authPath, "utf-8")) as Record<
@@ -121,6 +145,7 @@ function readSub2apiCredential(): { key: string; base: string; protocol: Protoco
         key: resolveValue(cred.key, cred.env),
         base: (resolveValue(cred.env?.SUB2API_BASE_URL, cred.env) || DEFAULT_BASE).replace(/\/+$/, ""),
         protocol: readProtocolMode((name) => resolveValue(cred.env?.[name], cred.env)),
+        defaultContextWindow: readDefaultContextWindow((name) => resolveValue(cred.env?.[name], cred.env)),
       };
     }
   } catch {
@@ -130,6 +155,7 @@ function readSub2apiCredential(): { key: string; base: string; protocol: Protoco
     key: process.env.SUB2API_KEY ?? "",
     base: (process.env.SUB2API_BASE_URL ?? DEFAULT_BASE).replace(/\/+$/, ""),
     protocol: readProtocolMode((name) => process.env[name]),
+    defaultContextWindow: readDefaultContextWindow((name) => process.env[name]),
   };
 }
 
@@ -203,10 +229,10 @@ const isClaudeModel = (id: string) => /claude/i.test(id);
 
 /**
  * Context and output limits per Claude generation, mirroring pi's built-in
- * anthropic model table. Ids newer than that table get the 1M context their
- * generation ships with but a conservative output cap — an under-declared
- * maxTokens only shortens replies, while an over-declared one is a hard 400.
- * First match wins.
+ * anthropic model table. Ids newer than that table fall back to
+ * CLAUDE_FALLBACK (or SUB2API_DEFAULT_CONTEXT_WINDOW when set) with a
+ * conservative output cap — an under-declared maxTokens only shortens replies,
+ * while an over-declared one is a hard 400. First match wins.
  */
 const CLAUDE_SPECS: Array<[RegExp, Omit<ModelSpec, "protocol" | "reasoning">]> = [
   [/opus-4-6/, { contextWindow: 1000000, maxTokens: 128000, thinkingLevelMap: { xhigh: "max" } }],
@@ -215,6 +241,8 @@ const CLAUDE_SPECS: Array<[RegExp, Omit<ModelSpec, "protocol" | "reasoning">]> =
   [/opus-4-[01]|opus-4-2025/, { contextWindow: 200000, maxTokens: 32000 }],
   [/claude-3-(5-)?(haiku|sonnet|opus)/, { contextWindow: 200000, maxTokens: 8192 }],
 ];
+// Fallback for Claude ids that match no generation above. The window can be
+// overridden with SUB2API_DEFAULT_CONTEXT_WINDOW; the output cap stays conservative.
 const CLAUDE_FALLBACK: Omit<ModelSpec, "protocol" | "reasoning"> = { contextWindow: 200000, maxTokens: 64000 };
 
 // Everything before Claude 3.7 predates extended thinking.
@@ -228,13 +256,23 @@ const isReasoningOpenAI = (id: string) => /gpt-5|codex|^o[1-9]|reason|think/i.te
  * follows SUB2API_PROTOCOL. Keeping the two apart means forcing a protocol does not
  * silently hand a model the other family's context window.
  */
-function resolveModelSpec(id: string, mode: ProtocolMode): ModelSpec {
+function resolveModelSpec(id: string, mode: ProtocolMode, defaultContextWindow?: number): ModelSpec {
   const isClaude = isClaudeModel(id);
   const protocol: Protocol = mode === "auto" ? (isClaude ? "anthropic-messages" : "openai-completions") : mode;
 
+  const claudeLimits = CLAUDE_SPECS.find(([re]) => re.test(id))?.[1] ?? {
+    ...CLAUDE_FALLBACK,
+    contextWindow: defaultContextWindow ?? CLAUDE_FALLBACK.contextWindow,
+  };
+
   const { reasoning, thinkingLevelMap, ...limits } = isClaude
-    ? { reasoning: isReasoningClaude(id), ...(CLAUDE_SPECS.find(([re]) => re.test(id))?.[1] ?? CLAUDE_FALLBACK) }
-    : { reasoning: isReasoningOpenAI(id), thinkingLevelMap: undefined, contextWindow: 400000, maxTokens: 128000 };
+    ? { reasoning: isReasoningClaude(id), ...claudeLimits }
+    : {
+        reasoning: isReasoningOpenAI(id),
+        thinkingLevelMap: undefined,
+        contextWindow: defaultContextWindow ?? 400000,
+        maxTokens: 128000,
+      };
 
   return {
     protocol,
@@ -274,7 +312,7 @@ function formatUsage(data: any): string {
 }
 
 export default async function (pi: ExtensionAPI) {
-  const { key, base, protocol: protocolMode } = readSub2apiCredential();
+  const { key, base, protocol: protocolMode, defaultContextWindow } = readSub2apiCredential();
 
   const modelsUrl = `${base}/v1/models`;
   if (!key) {
@@ -303,7 +341,7 @@ export default async function (pi: ExtensionAPI) {
     return;
   }
 
-  const specs = models.map((m) => ({ id: m.id, spec: resolveModelSpec(m.id, protocolMode) }));
+  const specs = models.map((m) => ({ id: m.id, spec: resolveModelSpec(m.id, protocolMode, defaultContextWindow) }));
 
   // The Anthropic SDK appends /v1/messages to its baseURL, while the OpenAI ones
   // append /chat/completions or /responses to a base that already ends in /v1.

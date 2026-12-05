@@ -62,11 +62,16 @@ chmod 600 ~/.pi/agent/auth.json
   `http://localhost:8080`.
 - `env.SUB2API_PROTOCOL` — optional, and normally left out. Pins every model to one wire protocol
   instead of letting the extension choose. See [Protocol](#protocol).
+- `env.SUB2API_DEFAULT_CONTEXT_WINDOW` — optional fallback context window (positive integer) for
+  model ids that match no explicit rule. Unset keeps the built-in defaults: 200000 for unknown
+  Claude ids and 400000 for other ids. Per-model exceptions belong in pi's
+  `~/.pi/agent/models.json` under `providers.sub2api.modelOverrides`, which pi applies after the
+  extension registers its models.
 
 pi resolves the key from `auth.json["sub2api"]` for inference; the extension reads the same entry
 for its own `/v1/models` and `/v1/usage` calls. `SUB2API_KEY` / `SUB2API_BASE_URL` /
-`SUB2API_PROTOCOL` environment variables are used as a fallback if the `auth.json` entry is
-absent.
+`SUB2API_PROTOCOL` / `SUB2API_DEFAULT_CONTEXT_WINDOW` environment variables are used as a fallback
+if the `auth.json` entry is absent.
 
 ## Protocol
 
@@ -210,9 +215,10 @@ sub2api usage
   `minimal` is marked unsupported because the upstream rejects `reasoning_effort: "minimal"`.
 - **Model metadata**: the gateway's model list reports no per-model limits, so `contextWindow` and
   `maxTokens` come from a table keyed on the model id — Claude generations mirror pi's built-in
-  Anthropic values, and everything else gets 400000/128000. Claude ids newer than that table get
-  their generation's context window with a conservative output cap: an under-declared `maxTokens`
-  only shortens replies, while an over-declared one is a hard 400.
+  Anthropic values, and everything else gets 400000/128000 by default. Set
+  `env.SUB2API_DEFAULT_CONTEXT_WINDOW` to change the fallback window for ids without an explicit
+  rule. Per-model exceptions belong in pi's `models.json` `modelOverrides`, which apply on top.
+  An under-declared `maxTokens` only shortens replies, while an over-declared one is a hard 400.
 
 ## Development
 
